@@ -1,4 +1,8 @@
-"""SDLView: lightweight live viewer for Suzuki SDL ECUs (built for Swift G10A, ECU ID 1453).
+#!/usr/bin/env python3
+"""SDLView: lightweight live viewer for Suzuki SDL ECUs.
+
+ECU profiles: 1453 (Swift G10A, verified on the car) and 1202 (Vitara/Sidekick/Tracker 1.6 16V,
+main readings checked on a Vitara JLX G16B). The profile follows the ID the ECU reports.
 
 Run:
     python sdlview.py        (pick the COM port, then Connect)
@@ -17,6 +21,8 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
@@ -25,9 +31,7 @@ from tkinter import messagebox, ttk
 import serial
 import serial.tools.list_ports
 
-BAUD = 7812
-ADDRS = list(range(0x30))  # 0x00-0x2F respond; max 37 addresses per request
-CHUNK = 24
+BAUDS = (7812, 15625)  # SDL speeds, tried in this order until the ECU answers
 STOP_FRAME = bytes(8)
 IDLE_MIN, IDLE_MAX = 600, 1600
 AUTO_STOP_HIGH, AUTO_STOP_LOW = 2500, 300
@@ -73,6 +77,19 @@ FAULTS_1453 = {
     (1, 4): (51, "EGR system malfunction"),
 }
 
+# Fault codes of ECU 1202: byte 0 is the same, byte 1 differs (airflow meter instead of MAP).
+FAULTS_1202 = {
+    **{key: fault for key, fault in FAULTS_1453.items() if key[0] == 0},
+    (1, 0): (33, "Airflow meter (MAF): signal too high"),
+    (1, 1): (34, "Airflow meter (MAF): signal too low"),
+    (1, 2): (41, "Ignition: fail-safe signal missing"),
+    (1, 3): (42, "Crank angle sensor: no signal while cranking"),
+    (1, 4): (44, "Idle switch: open circuit, or TPS badly adjusted"),
+    (1, 5): (45, "Idle switch: shorted to ground, or TPS badly adjusted"),
+    (1, 6): (51, "EGR system malfunction"),
+    (1, 7): (53, "Ground circuit fault (wrong ECU or missing ground wire)"),
+}
+
 
 def app_dir() -> Path:
     return Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
@@ -114,10 +131,23 @@ class SDLPort:
     """Half-duplex SDL over a KKL/FTDI cable: every byte sent is echoed back first."""
 
     def __init__(self, port: str):
-        self.ser = serial.Serial(port, BAUD, bytesize=8, parity="N", stopbits=1, timeout=0.3, write_timeout=1)
+        self.ser = serial.Serial(port, BAUDS[0], bytesize=8, parity="N", stopbits=1, timeout=0.3, write_timeout=1)
 
     def close(self) -> None:
         self.ser.close()
+
+    def identify(self) -> tuple[str, str]:
+        """Find the ECU's baud rate. Returns (status, ECU ID); the port stays on the baud rate that worked."""
+        status = "no response"
+        for baud in BAUDS:
+            self.ser.baudrate = baud
+            for _ in range(2):
+                status, data, _ = self.request(0x10)
+                if status == "ok" and len(data) == 2:
+                    return "ok", bytes(data).hex().upper()
+                if status == "ok":
+                    status = "invalid response"
+        return status, ""
 
     def request(self, header: int, data: bytes = b"") -> tuple[str, list[int], str]:
         body = bytes([header, 3 + len(data)]) + data
@@ -145,7 +175,7 @@ class Link(threading.Thread):
     """Background thread: polls all addresses continuously and executes control commands.
 
     Messages to the GUI (out queue):
-        ("connected", ecu_id), ("sample", t, {addr: value}), ("ack", text), ("error", text),
+        ("connected", ecu_id, baud), ("sample", t, {addr: value}), ("ack", text), ("error", text),
         ("idle_state", target_rpm_or_None, stop_pending), ("closed", text, is_error, stop_failed)
     Commands from the GUI (cmds queue): ("idle", rpm) or ("stop",).
 
@@ -197,25 +227,27 @@ class Link(threading.Thread):
             return
         closing_msg, closing_error = "Disconnected", False
         try:
-            status, data, _ = sdl.request(0x10)
+            status, ecu_id = sdl.identify()
             if status != "ok":
                 closing_msg, closing_error = f"No response from ECU ({status}). Ignition on?", True
                 return
-            self.out.put(("connected", bytes(data).hex().upper()))
+            profile = profile_for(ecu_id)
+            addrs = profile.addrs
+            self.out.put(("connected", ecu_id, sdl.ser.baudrate))
             failures = 0
             while not self.halt.is_set():
                 self._handle_commands(sdl)
                 if self.stop_pending and not self.halt.is_set():
                     self._send_stop(sdl, "STOP (retry)")
                 values = {}
-                for i in range(0, len(ADDRS), CHUNK):
+                for i in range(0, len(addrs), profile.chunk):
                     if self.halt.is_set():
                         break
-                    part = ADDRS[i:i + CHUNK]
+                    part = addrs[i:i + profile.chunk]
                     status, data, _ = sdl.request(0x13, bytes(part))
                     if status == "ok":
                         values.update(zip(part, data))
-                if len(values) == len(ADDRS):
+                if len(values) == len(addrs):
                     failures = 0
                     self.out.put(("sample", time.time(), values))
                 elif not self.halt.is_set():
@@ -271,8 +303,8 @@ def pressure_mbar(raw: int) -> float:
     return raw * 6.4844 - 193.33
 
 
-def derive(v: dict, history: deque) -> dict:
-    """Converted values. history = recent (t, values) for the RPM median and the full injector pulse."""
+def derive_1453(v: dict, history: deque) -> dict:
+    """Converted values of ECU 1453. history = recent (t, values) for the RPM median and the full injector pulse."""
     rpms = [((h[0x04] & 0x3F) * 256 + h[0x05]) * 0.195 for _, h in history if h[0x04] & 0xC0 == 0]
     rpm_raw = ((v[0x04] & 0x3F) * 256 + v[0x05]) * 0.195 if v[0x04] & 0xC0 == 0 else None
     injs = [((h[0x0D] << 8) | h[0x0E]) * 0.002 for _, h in history]
@@ -301,6 +333,47 @@ def derive(v: dict, history: deque) -> dict:
     }
 
 
+NO_IAT_1202 = 6  # constant raw value (-36 °C) on a Vitara without an intake air temperature sensor
+
+
+def derive_1202(v: dict, history: deque) -> dict:
+    """Converted values of ECU 1202, see README for what was checked on a car."""
+    def rpm_of(h: dict) -> float | None:  # the top bits cannot be set at a real engine speed (> 16000 rpm)
+        return (h[0x04] * 256 + h[0x05]) * 0.9766 if h[0x04] & 0xC0 == 0 else None
+
+    rpms = [rpm for rpm in (rpm_of(h) for _, h in history) if rpm is not None]
+    status1, status2 = v[0x1A], v[0x1B]
+    return {
+        "rpm": statistics.median(rpms) if rpms else None,
+        "rpm_raw": rpm_of(v),
+        "target_idle": math.floor(v[0x06] * 7.84375),
+        "vss": v[0x07] * 1.17,
+        "ect": v[0x08] * 0.9375 - 75,
+        "egrt": v[0x09] * 0.95,              # EGR temperature sensor, only fitted for some markets
+        "tps_pct": v[0x0A] * 0.49,
+        "tps_v": v[0x0B] * 5 / 256 * 1.024,
+        "o2": v[0x0C] / 205,
+        "adv": v[0x0D] * -0.352 + 60.7,
+        "adv_raw": v[0x0D],
+        "inj": max((h[0x0E] * 256 + h[0x0F]) * 0.004 for _, h in history),
+        "maf": (v[0x10] * 256 + v[0x11]) * 0.0101,
+        "iac": v[0x12],
+        "stft": (v[0x14] - 128) / 128 * 100,
+        "ltft": (v[0x15] - 128) / 128 * 100,
+        "batt": v[0x17] / 13.64,
+        "purge": v[0x18],
+        "ve": v[0x19] * 0.78 - 0.55,
+        "iat": None if v[0x1D] == NO_IAT_1202 else temp_c(v[0x1D]),
+        "fuel_pump": bool(status1 & 0x04),
+        "egr": bool(status1 & 0x02),
+        "o2_active": bool(status2 & 0x20),
+        "ctp": bool(status2 & 0x10),
+        "in_drive": bool(status2 & 0x08),    # A/T selector: P/N or D
+        "ac_press": bool(status2 & 0x04),
+        "ps": bool(status2 & 0x02),
+    }
+
+
 def decode_faults(table: dict, byte_index: int, value: int) -> list[tuple[int | None, str]]:
     """byte_index 0/1 = current (0x00/0x01), 2/3 = stored (0x02/0x03, same bit layout as 0/1)."""
     out = []
@@ -313,7 +386,7 @@ def decode_faults(table: dict, byte_index: int, value: int) -> list[tuple[int | 
 
 # ---------------------------------------------------------------- GUI
 
-TILES = [  # key, title, unit, format, unconfirmed formula
+TILES_1453 = [  # key, title, unit, format, unconfirmed formula
     ("rpm", "Engine speed", "rpm", "{:.0f}", False),
     ("target_idle", "Target idle", "rpm", "{:.0f}", False),
     ("ect", "Coolant temp", "°C", "{:.0f}", False),
@@ -335,6 +408,33 @@ TILES = [  # key, title, unit, format, unconfirmed formula
     ("at_level", "A/T throttle level", "0 – 7", "{:.0f}", False),
     ("glitches", "RPM glitches", "per minute   (speed signal spikes)", "{:.0f}", False),
 ]
+TILES_1202 = [
+    ("rpm", "Engine speed", "rpm", "{:.0f}", False),
+    ("target_idle", "Target idle", "rpm", "{:.0f}", False),
+    ("ect", "Coolant temp", "°C", "{:.0f}", False),
+    ("iat", "Intake air temp", "°C", "{:.0f}", True),
+    ("maf", "Airflow (MAF)", "g/s", "{:.1f}", False),
+    ("tps_v", "Throttle", "V", "{:.2f}", False),
+    ("tps_pct", "Throttle opening", "%", "{:.0f}", False),
+    ("ctp", "Closed throttle", "idle switch", "{}", False),
+    ("iac", "IAC flow", "l/min", "{:.0f}", False),
+    ("inj", "Injector pulse", "ms", "{:.2f}", False),
+    ("adv", "Ignition advance", "° BTDC", "{:.0f}", False),
+    ("batt", "Battery", "V", "{:.2f}", False),
+    ("o2", "O2 sensor", "V   (rich > 0.45 > lean)", "{:.2f}", False),
+    ("stft", "Short-term fuel trim", "%   (+ = richer)", "{:+.1f}", True),
+    ("ltft", "Long-term fuel trim", "%   (+ = richer)", "{:+.1f}", True),
+    ("vss", "Vehicle speed", "km/h", "{:.0f}", True),
+    ("ve", "Volumetric efficiency", "%", "{:.0f}", True),
+    ("purge", "Canister purge", "%", "{:.0f}", True),
+    ("egr", "EGR valve", "", "{}", True),
+    ("fuel_pump", "Fuel pump", "", "{}", False),
+    ("o2_active", "O2 sensor active", "", "{}", True),
+    ("ac_press", "A/C pressure switch", "", "{}", True),
+    ("ps", "Power steering switch", "", "{}", True),
+    ("in_drive", "A/T in D", "", "{}", True),
+    ("glitches", "RPM glitches", "per minute   (speed signal spikes)", "{:.0f}", False),
+]
 TILE_COLUMNS = 5
 O2_SWITCH_V = 0.45  # stoichiometric switch point of a zirconia O2 sensor
 GLITCH_RATIO = 1.8  # a single sample this far above both neighbours counts as a glitch
@@ -343,7 +443,7 @@ GLITCH_WARN = 3  # glitches per minute that turn the tile amber (a wrong distrib
 
 
 # Graph signals: name -> (unit, default range, getter(derived, raw))
-SIGNALS: dict[str, tuple] = {
+SIGNALS_1453: dict[str, tuple] = {
     "Engine speed": ("rpm", (0, 3000), lambda d, v: d["rpm"]),
     "Engine speed (unfiltered)": ("rpm", (0, 4000), lambda d, v: d["rpm_raw"]),
     "RPM glitches": ("/min", (0, 20), lambda d, v: d["glitches"]),
@@ -366,10 +466,107 @@ SIGNALS: dict[str, tuple] = {
     "Long-term trim": ("%", (-25, 25), lambda d, v: d["ltft"]),
     "A/T throttle level": ("0-7", (0, 7), lambda d, v: d["at_level"]),
 }
-for _a in ADDRS:
-    SIGNALS[f"Raw 0x{_a:02X}"] = ("raw", (0, 255), lambda d, v, a=_a: v[a])
+SIGNALS_1202: dict[str, tuple] = {
+    "Engine speed": ("rpm", (0, 3000), lambda d, v: d["rpm"]),
+    "Engine speed (unfiltered)": ("rpm", (0, 4000), lambda d, v: d["rpm_raw"]),
+    "RPM glitches": ("/min", (0, 20), lambda d, v: d["glitches"]),
+    "Target idle": ("rpm", (0, 2000), lambda d, v: d["target_idle"]),
+    "Coolant temp": ("°C", (-20, 120), lambda d, v: d["ect"]),
+    "Intake air temp": ("°C", (-20, 60), lambda d, v: d["iat"]),
+    "Airflow (MAF)": ("g/s", (0, 50), lambda d, v: d["maf"]),
+    "Throttle": ("V", (0, 5), lambda d, v: d["tps_v"]),
+    "Throttle opening": ("%", (0, 100), lambda d, v: d["tps_pct"]),
+    "IAC flow": ("l/min", (0, 255), lambda d, v: d["iac"]),
+    "Injector pulse": ("ms", (0, 20), lambda d, v: d["inj"]),
+    "Ignition advance": ("°", (-15, 60), lambda d, v: d["adv"]),
+    "Battery": ("V", (8, 16), lambda d, v: d["batt"]),
+    "O2 sensor": ("V", (0, 1), lambda d, v: d["o2"]),
+    "Short-term trim": ("%", (-25, 25), lambda d, v: d["stft"]),
+    "Long-term trim": ("%", (-25, 25), lambda d, v: d["ltft"]),
+    "Vehicle speed": ("km/h", (0, 150), lambda d, v: d["vss"]),
+    "Volumetric efficiency": ("%", (0, 100), lambda d, v: d["ve"]),
+    "Canister purge": ("%", (0, 100), lambda d, v: d["purge"]),
+    "EGR temperature": ("°C", (0, 250), lambda d, v: d["egrt"]),
+    "Closed throttle": ("on/off", (0, 1), lambda d, v: float(d["ctp"])),
+    "EGR valve": ("on/off", (0, 1), lambda d, v: float(d["egr"])),
+}
 NO_SIGNAL = "—"
-DEFAULT_CHANNELS = ["Engine speed", "O2 sensor", "Short-term trim", "ISC position"]
+
+
+def _num(key: str, fmt: str = "{}") -> Callable[[dict], object]:
+    """CSV cell: formatted value, empty when there is no valid value."""
+    return lambda d: "" if d[key] is None else fmt.format(d[key])
+
+
+def _flag(key: str) -> Callable[[dict], object]:
+    return lambda d: int(d[key])
+
+
+LOG_1453 = [  # CSV column, cell
+    ("rpm", _num("rpm", "{:.0f}")), ("target_idle", _num("target_idle")), ("coolant_c", _num("ect", "{:.1f}")),
+    ("iat_c", _num("iat", "{:.1f}")), ("map_mbar", _num("map", "{:.0f}")), ("baro_mbar", _num("baro", "{:.0f}")),
+    ("tps_v", _num("tps_v", "{:.2f}")), ("tps_angle", _num("tps_angle")), ("isc_pos_pct", _num("isc")),
+    ("inj_ms", _num("inj", "{:.3f}")), ("advance_deg", _num("adv", "{:.1f}")), ("battery_v", _num("batt", "{:.2f}")),
+    ("ctp", _flag("ctp")), ("fan", _flag("fan")), ("o2_v", _num("o2", "{:.3f}")),
+    ("stft_pct", _num("stft", "{:.1f}")), ("ltft_pct", _num("ltft", "{:.1f}")), ("at_level", _num("at_level")),
+    ("rpm_unfiltered", _num("rpm_raw", "{:.0f}")), ("rpm_glitches_min", _num("glitches")),
+]
+LOG_1202 = [
+    ("rpm", _num("rpm", "{:.0f}")), ("target_idle", _num("target_idle")), ("coolant_c", _num("ect", "{:.1f}")),
+    ("iat_c", _num("iat", "{:.1f}")), ("maf_g_s", _num("maf", "{:.2f}")), ("tps_v", _num("tps_v", "{:.2f}")),
+    ("tps_pct", _num("tps_pct", "{:.1f}")), ("iac_l_min", _num("iac")), ("inj_ms", _num("inj", "{:.3f}")),
+    ("advance_deg", _num("adv", "{:.1f}")), ("battery_v", _num("batt", "{:.2f}")), ("o2_v", _num("o2", "{:.3f}")),
+    ("stft_pct", _num("stft", "{:.1f}")), ("ltft_pct", _num("ltft", "{:.1f}")), ("vss_kmh", _num("vss", "{:.0f}")),
+    ("ve_pct", _num("ve", "{:.1f}")), ("purge_pct", _num("purge")), ("egr_temp_c", _num("egrt", "{:.0f}")),
+    ("ctp", _flag("ctp")), ("egr", _flag("egr")), ("fuel_pump", _flag("fuel_pump")),
+    ("o2_active", _flag("o2_active")), ("ac_press", _flag("ac_press")), ("ps", _flag("ps")),
+    ("in_drive", _flag("in_drive")),
+    ("rpm_unfiltered", _num("rpm_raw", "{:.0f}")), ("rpm_glitches_min", _num("glitches")),
+]
+
+
+# ---------------------------------------------------------------- ECU profiles
+
+@dataclass(frozen=True)
+class Profile:
+    """Everything that differs between ECUs. The frame format is the same for all of them."""
+    addrs: list[int]            # addresses to poll
+    chunk: int                  # addresses per request
+    derive: Callable[[dict, deque], dict]
+    faults: dict
+    tiles: list
+    signals: dict
+    channels: list[str]         # default graph channels
+    log: list
+    idle: bool = False          # idle command allowed
+    idle_tested: bool = False   # idle command tried on a car; otherwise the app warns first
+    note: str = ""              # warning in the status bar
+
+
+def _with_raw(signals: dict, addrs: list[int]) -> dict:
+    return signals | {f"Raw 0x{a:02X}": ("raw", (0, 255), lambda d, v, a=a: v[a]) for a in addrs}
+
+
+_ADDRS_1453 = list(range(0x30))  # 0x00-0x2F respond; max 37 addresses per request
+_ADDRS_1202 = list(range(0x1E))
+_CHANNELS_1453 = ["Engine speed", "O2 sensor", "Short-term trim", "ISC position"]
+_CHANNELS_1202 = ["Engine speed", "O2 sensor", "Short-term trim", "Airflow (MAF)"]
+
+PROFILES = {
+    "1453": Profile(_ADDRS_1453, 24, derive_1453, FAULTS_1453, TILES_1453, _with_raw(SIGNALS_1453, _ADDRS_1453),
+                    _CHANNELS_1453, LOG_1453, idle=True, idle_tested=True),
+    "1202": Profile(_ADDRS_1202, 8, derive_1202, FAULTS_1202, TILES_1202, _with_raw(SIGNALS_1202, _ADDRS_1202),
+                    _CHANNELS_1202, LOG_1202, idle=True),
+}
+# Unknown ECU: shown with the 1453 formulas (use the Raw tab), and never controlled.
+UNKNOWN_PROFILE = Profile(_ADDRS_1453, 8, derive_1453, FAULTS_1453, TILES_1453, PROFILES["1453"].signals,
+                          _CHANNELS_1453, LOG_1453, note="unknown ECU: 1453 formulas, values may be wrong")
+
+
+def profile_for(ecu_id: str) -> Profile:
+    return PROFILES.get(ecu_id, UNKNOWN_PROFILE)
+
+
 WINDOWS = {"10 s": 10, "30 s": 30, "1 min": 60, "2 min": 120, "5 min": 300}
 
 
@@ -385,7 +582,8 @@ def format_value(value: float) -> str:
 class GraphTab:
     """Four stacked live line charts, each with a selectable signal."""
 
-    def __init__(self, nb: ttk.Notebook):
+    def __init__(self, nb: ttk.Notebook, profile: Profile):
+        self.signals = profile.signals
         self.points: deque = deque()  # (t, {signal: value})
         self.paused_at: float | None = None
         outer = ttk.Frame(nb, padding=6)
@@ -396,16 +594,18 @@ class GraphTab:
         side.pack(side="left", fill="y")
         self.channels: list[tk.StringVar] = []
         self.value_labels: list[tk.Label] = []
-        names = [NO_SIGNAL] + list(SIGNALS)
+        self.combos: list[ttk.Combobox] = []
+        names = [NO_SIGNAL] + list(self.signals)
         for i in range(4):
             box = ttk.LabelFrame(side, text=f"Channel {i + 1}", padding=6)
             box.pack(fill="x", pady=4)
-            var = tk.StringVar(value=DEFAULT_CHANNELS[i])
+            var = tk.StringVar(value=profile.channels[i])
             combo = ttk.Combobox(box, textvariable=var, values=names, state="readonly", width=18)
             combo.pack(fill="x")
             combo.bind("<<ComboboxSelected>>", lambda _e: self.redraw())
             label = tk.Label(box, text="--", fg=CHANNEL_COLOURS[i], bg=C["surface"], font=("Segoe UI", 16, "bold"))
             label.pack(anchor="w", pady=(4, 0))
+            self.combos.append(combo)
             self.channels.append(var)
             self.value_labels.append(label)
 
@@ -428,8 +628,16 @@ class GraphTab:
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _e: self.redraw())
 
+    def set_profile(self, profile: Profile) -> None:
+        self.signals = profile.signals
+        for var, combo, default in zip(self.channels, self.combos, profile.channels):
+            combo.configure(values=[NO_SIGNAL] + list(self.signals))
+            if var.get() != NO_SIGNAL and var.get() not in self.signals:
+                var.set(default)
+        self.clear()
+
     def add(self, t: float, d: dict, v: dict) -> None:
-        self.points.append((t, {name: get(d, v) for name, (_, _, get) in SIGNALS.items()}))
+        self.points.append((t, {name: get(d, v) for name, (_, _, get) in self.signals.items()}))
         # keep the longest window; while paused, keep everything after the paused view (hard cap ~1 h)
         oldest = (self.paused_at if self.paused_at is not None else t) - max(WINDOWS.values()) - 5
         while self.points and (self.points[0][0] < oldest or len(self.points) > 20000):
@@ -470,7 +678,7 @@ class GraphTab:
         font = ("Segoe UI", 9)
 
         for row, (ch, name) in enumerate(active):
-            unit, (lo, hi), _ = SIGNALS[name]
+            unit, (lo, hi), _ = self.signals[name]
             values = [vals[name] for _, vals in pts if vals[name] is not None]
             if values:
                 if self.autoscale.get():
@@ -596,6 +804,7 @@ class App:
         self.q: queue.Queue = queue.Queue()
         self.link: Link | None = None
         self.ecu_id = ""
+        self.profile = PROFILES["1453"]  # layout before the first connection
         self.history: deque = deque()
         self.prev: dict | None = None
         self.sample_times: deque = deque(maxlen=20)
@@ -611,9 +820,10 @@ class App:
         self.stop_pending = False
         self.auto_stop_sent = False
         self.link_error = False
+        self.baud = 0
         self.closing = False
 
-        root.title("SDLView")
+        root.title("SDLView - v0.1.0 - linh.d.nguyen0@gmail.com")
         scale = root.winfo_fpixels("1i") / 96  # Windows display scaling (1.0 = 100 %)
         width = min(int(1100 * scale), int(root.winfo_screenwidth() * 0.95))
         height = min(int(740 * scale), int(root.winfo_screenheight() * 0.88))
@@ -651,7 +861,7 @@ class App:
         nb = ttk.Notebook(self.root)
         nb.pack(fill="both", expand=True, padx=8, pady=(4, 0))
         self._build_dashboard(nb)
-        self.graph = GraphTab(nb)
+        self.graph = GraphTab(nb, self.profile)
         self._build_faults(nb)
         self._build_raw(nb)
         self.notebook = nb
@@ -689,11 +899,22 @@ class App:
         ttk.Label(status_col, textvariable=self.idle_var, width=36, style="Muted.TLabel").pack(anchor="w")
 
     def _build_dashboard(self, nb: ttk.Notebook) -> None:
-        frame = tk.Frame(nb, bg=C["bg"], padx=6, pady=6)
-        nb.add(frame, text="Dashboard")
+        self.dashboard = tk.Frame(nb, bg=C["bg"], padx=6, pady=6)
+        nb.add(self.dashboard, text="Dashboard")
+        self._fill_dashboard()
+
+    def _fill_dashboard(self) -> None:
+        """(Re)create the tiles of the current profile."""
+        frame = self.dashboard
+        for child in frame.winfo_children():
+            child.destroy()
+        for r in range(frame.grid_size()[1]):
+            frame.rowconfigure(r, weight=0, uniform="")
+        tiles = self.profile.tiles
+        compact = len(tiles) > 4 * TILE_COLUMNS  # a fifth row needs smaller tiles to keep the units visible
         self.tiles = {}
-        for n, (key, title, unit, _, unconfirmed) in enumerate(TILES):
-            tile = tk.Frame(frame, bg=C["tile"], padx=12, pady=8, highlightthickness=1,
+        for n, (key, title, unit, _, unconfirmed) in enumerate(tiles):
+            tile = tk.Frame(frame, bg=C["tile"], padx=12, pady=3 if compact else 8, highlightthickness=1,
                             highlightbackground=C["border"])
             tile.grid(row=n // TILE_COLUMNS, column=n % TILE_COLUMNS, sticky="nsew", padx=5, pady=5)
             head = tk.Frame(tile, bg=C["tile"])
@@ -701,11 +922,12 @@ class App:
             tk.Label(head, text=title, fg=C["muted"], bg=C["tile"], font=("Segoe UI", 10)).pack(side="left")
             if unconfirmed:
                 tk.Label(head, text="⚠", fg=C["warn"], bg=C["tile"], font=("Segoe UI", 10)).pack(side="left", padx=4)
-            val = tk.Label(tile, text="--", fg=C["text"], bg=C["tile"], font=("Segoe UI", 26, "bold"))
+            val = tk.Label(tile, text="--", fg=C["text"], bg=C["tile"],
+                           font=("Segoe UI", 20 if compact else 26, "bold"))
             val.pack(anchor="w")
             tk.Label(tile, text=unit, fg=C["dim"], bg=C["tile"], font=("Segoe UI", 9)).pack(anchor="w")
             self.tiles[key] = val
-        rows = -(-len(TILES) // TILE_COLUMNS)
+        rows = -(-len(tiles) // TILE_COLUMNS)
         for c in range(TILE_COLUMNS):
             frame.columnconfigure(c, weight=1, uniform="tiles")
         for r in range(rows):
@@ -726,7 +948,7 @@ class App:
         self.fault_text.tag_configure("none", foreground=C["ok"])
         self.fault_text.pack(fill="both", expand=True)
         ttk.Label(frame, text="Clearing: disconnect the battery negative for ~1 minute "
-                              "(no SDL clear command is known yet).", style="Muted.TLabel").pack(anchor="w", pady=6)
+                              "(SDLView does not send a clear command).", style="Muted.TLabel").pack(anchor="w", pady=6)
 
     def _build_raw(self, nb: ttk.Notebook) -> None:
         frame = ttk.Frame(nb, padding=6)
@@ -738,12 +960,28 @@ class App:
             self.raw_tree.column(col, width=w, anchor="center")
         self.raw_tree.column("#0", width=90)
         self.raw_tree.tag_configure("changed", background=C["changed"], foreground=C["warn"])
-        for a in ADDRS:
-            self.raw_tree.insert("", "end", iid=str(a), text=f"0x{a:02X}", values=("", "", ""))
+        self._fill_raw()
         scroll = ttk.Scrollbar(frame, command=self.raw_tree.yview)
         self.raw_tree.configure(yscrollcommand=scroll.set)
         self.raw_tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="left", fill="y")
+
+    def _fill_raw(self) -> None:
+        self.raw_tree.delete(*self.raw_tree.get_children())
+        for a in self.profile.addrs:
+            self.raw_tree.insert("", "end", iid=str(a), text=f"0x{a:02X}", values=("", "", ""))
+
+    def set_profile(self, profile: Profile) -> None:
+        """Switch the layout to the connected ECU."""
+        if profile is self.profile:
+            return
+        if self.log_file:
+            self.close_log("Log stopped (other ECU):")  # its columns no longer fit
+        self.profile = profile
+        self.idle_confirmed = False
+        self._fill_dashboard()
+        self._fill_raw()
+        self.graph.set_profile(profile)
 
     # ---- connection
     def refresh_ports(self) -> None:
@@ -791,7 +1029,7 @@ class App:
 
     # ---- idle command
     def send_idle(self) -> None:
-        if not self.link:
+        if not self.link or not self.profile.idle:
             return
         try:
             rpm = max(IDLE_MIN, min(IDLE_MAX, int(self.idle_rpm.get())))
@@ -803,7 +1041,10 @@ class App:
                 "Idle command",
                 f"Temporarily set the ECU target idle to {rpm} rpm?\n\n"
                 "Restore (stop) sets it back. It is also stopped automatically on disconnect, "
-                f"on closing, or on abnormal engine speed (> {AUTO_STOP_HIGH} rpm or stall).")
+                f"on closing, or on abnormal engine speed (> {AUTO_STOP_HIGH} rpm or stall)."
+                + (f"\n\nNot yet tested on ECU {self.ecu_id}. Only use it with the car "
+                   "standing still, in neutral, throttle closed and the engine warm (above 70 °C)."
+                   if not self.profile.idle_tested else ""))
             if not ok:
                 return
             self.idle_confirmed = True
@@ -820,7 +1061,8 @@ class App:
         """Driven by the link thread: target that may be active in the ECU, and whether a stop is outstanding."""
         self.idle_target, self.stop_pending = target, stop_pending
         # no new target while a stop is still unconfirmed (the retry would cancel it straight away)
-        self.idle_send.configure(state="normal" if self.link and not stop_pending else "disabled")
+        self.idle_send.configure(state="normal" if self.link and self.profile.idle and not stop_pending
+                                 else "disabled")
         if stop_pending:
             self.idle_state_var.set("STOP NOT CONFIRMED – retrying")
             self.idle_state_lbl.configure(fg=C["danger"])
@@ -851,11 +1093,8 @@ class App:
         self.log_path = path
         self.log_rows = 0
         self.log_writer = csv.writer(self.log_file)
-        self.log_writer.writerow(["time", "ecu"] + [f"0x{a:02X}" for a in ADDRS] +
-                                 ["rpm", "target_idle", "coolant_c", "iat_c", "map_mbar", "baro_mbar", "tps_v",
-                                  "tps_angle", "isc_pos_pct", "inj_ms", "advance_deg", "battery_v", "ctp", "fan",
-                                  "o2_v", "stft_pct", "ltft_pct", "at_level", "rpm_unfiltered", "rpm_glitches_min",
-                                  "current_codes", "stored_codes"])
+        self.log_writer.writerow(["time", "ecu"] + [f"0x{a:02X}" for a in self.profile.addrs] +
+                                 [name for name, _ in self.profile.log] + ["current_codes", "stored_codes"])
         self.log_btn.configure(text="Stop log")
         self.log_var.set(f"Logging to {path.name}")
 
@@ -874,12 +1113,9 @@ class App:
         codes = lambda lst: " ".join(str(c) for c, _ in lst)  # noqa: E731
         try:
             self.log_writer.writerow(
-                [datetime.fromtimestamp(t).isoformat(timespec="milliseconds"), self.ecu_id] + [v[a] for a in ADDRS] +
-                ["" if d["rpm"] is None else f"{d['rpm']:.0f}", d["target_idle"], f"{d['ect']:.1f}",
-                 f"{d['iat']:.1f}", f"{d['map']:.0f}", f"{d['baro']:.0f}", f"{d['tps_v']:.2f}", d["tps_angle"],
-                 d["isc"], f"{d['inj']:.3f}", f"{d['adv']:.1f}", f"{d['batt']:.2f}", int(d["ctp"]), int(d["fan"]),
-                 f"{d['o2']:.3f}", f"{d['stft']:.1f}", f"{d['ltft']:.1f}", d["at_level"],
-                 "" if d["rpm_raw"] is None else f"{d['rpm_raw']:.0f}", d["glitches"], codes(cur), codes(sto)])
+                [datetime.fromtimestamp(t).isoformat(timespec="milliseconds"), self.ecu_id] +
+                [v[a] for a in self.profile.addrs] + [cell(d) for _, cell in self.profile.log] +
+                [codes(cur), codes(sto)])
             self.log_rows += 1
             if self.log_rows % 20 == 0:
                 self.log_file.flush()
@@ -915,11 +1151,12 @@ class App:
         kind = msg[0]
         if kind == "connected":
             self.ecu_id = msg[1]
-            known = self.ecu_id == "1453"  # formulas are verified for ECU 1453 only
-            self.set_status(f"Connected · ECU {self.ecu_id}" + ("" if known else
-                            " (formulas verified for ECU 1453 only)"), C["ok"] if known else C["warn"])
-            self.idle_send.configure(state="normal")
-            self.idle_stop.configure(state="normal")
+            self.baud = msg[2]
+            self.set_profile(profile_for(self.ecu_id))
+            self.show_connected()
+            state = "normal" if self.profile.idle else "disabled"
+            self.idle_send.configure(state=state)
+            self.idle_stop.configure(state=state)
         elif kind == "ack":
             self.idle_var.set(msg[1])
         elif kind == "idle_state":
@@ -951,10 +1188,15 @@ class App:
                 # Not from inside poll(): a modal dialog there would pause sample processing.
                 self.root.after_idle(lambda: messagebox.showwarning("Idle command", warning))
 
+    def show_connected(self) -> None:
+        note = self.profile.note
+        self.set_status(f"Connected · ECU {self.ecu_id} · {self.baud} baud" + (f" ({note})" if note else ""),
+                        C["warn"] if note else C["ok"])
+
     def on_sample(self, t: float, v: dict, render: bool = True) -> None:
         if self.link_error:
             self.link_error = False
-            self.set_status(f"Connected · ECU {self.ecu_id}", C["ok"])
+            self.show_connected()
         self.history.append((t, v))
         while self.history and t - self.history[0][0] > 1.2:
             self.history.popleft()
@@ -964,9 +1206,9 @@ class App:
             if span > 0:
                 self.rate_var.set(f"{(len(self.sample_times) - 1) / span:.1f} samples/s")
 
-        d = derive(v, self.history)
+        d = self.profile.derive(v, self.history)
         d["glitches"] = self.count_glitch(t, d["rpm_raw"])
-        table = FAULTS_1453  # only ECU 1453 is mapped; other ECUs get a warning in the status bar
+        table = self.profile.faults
         cur = decode_faults(table, 0, v[0x00]) + decode_faults(table, 1, v[0x01])
         sto = decode_faults(table, 2, v[0x02]) + decode_faults(table, 3, v[0x03])
         self.safety(d)  # first, so a display problem can never block the auto-stop
@@ -989,12 +1231,12 @@ class App:
         return len(self.glitch_times)
 
     def render(self, d: dict, v: dict, cur: list, sto: list) -> None:
-        for key, _, _, fmt, _ in TILES:
+        for key, _, _, fmt, _ in self.profile.tiles:
             val = d[key]
             colour = C["text"]
             if val is None:
-                text = "--"
-            elif key in ("ctp", "fan"):
+                text = "no signal" if key == "iat" else "--"
+            elif isinstance(val, bool):
                 text = "ON" if val else "OFF"
                 colour = C["ok"] if val else C["muted"]
             elif key == "o2":
@@ -1031,7 +1273,8 @@ class App:
         parts += [(f"  {c}  {txt}\n", "current") for c, txt in cur] or [("  none\n", "none")]
         parts += [("\nSTORED  (0x02, 0x03)\n", "head")]
         parts += [(f"  {c}  {txt}\n", "stored") for c, txt in sto] or [("  none\n", "none")]
-        parts += [(f"\n0x20 = {v[0x20]}   0x21 = {v[0x21]}   (meaning unknown)\n", "head")]
+        if 0x21 in v:
+            parts += [(f"\n0x20 = {v[0x20]}   0x21 = {v[0x21]}   (meaning unknown)\n", "head")]
         text = "".join(p for p, _ in parts)
         if self.fault_text.get("1.0", "end-1c") in (text, text.rstrip("\n")):
             return
@@ -1042,7 +1285,7 @@ class App:
         self.fault_text.configure(state="disabled")
 
     def show_raw(self, v: dict) -> None:
-        for a in ADDRS:
+        for a in self.profile.addrs:
             changed = self.prev is not None and self.prev.get(a) != v[a]
             self.raw_tree.item(str(a), values=(v[a], f"0x{v[a]:02X}", f"{v[a]:08b}"),
                                tags=("changed",) if changed else ())
